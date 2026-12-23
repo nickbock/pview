@@ -1,6 +1,6 @@
 use crate::api_types::{
-    HomeAutomationPostBackData, HomeAutomationRecordType, HomeAutomationService, ShadeBatteryKind,
-    ShadeCapabilityFlags, ShadeData, ShadePosition, ShadeUpdateMotion, UserData,
+    HomeAutomationPostBackData, HomeAutomationRecordType, HomeAutomationService, PositionKind,
+    ShadeBatteryKind, ShadeCapabilityFlags, ShadeData, ShadePosition, ShadeUpdateMotion, UserData,
 };
 use crate::discovery::ResolvedHub;
 use crate::hass_helper::*;
@@ -14,7 +14,7 @@ use axum::extract::Path;
 use mosquitto_rs::router::*;
 use mosquitto_rs::*;
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Debug;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -664,6 +664,83 @@ async fn register_shades(
         }
     }
 
+    // Shades that share a group on the hub can be moved with a single
+    // request, so expose each such group as a cover of its own.
+    let mut groups: BTreeMap<i32, Vec<&ShadeData>> = BTreeMap::new();
+    for shade in &shades {
+        if shade.group_id != 0 && shade.positions.is_some() {
+            groups.entry(shade.group_id).or_default().push(shade);
+        }
+    }
+
+    for (group_id, members) in groups {
+        if members.len() < 2 {
+            continue;
+        }
+
+        // The hub has no names for groups. Name the group after its
+        // room when all of its shades are in the same room.
+        let room_id = members[0].room_id;
+        let area = if members.iter().all(|shade| shade.room_id == room_id) {
+            room_id.and_then(|room_id| room_by_id.get(&room_id).map(|name| name.to_string()))
+        } else {
+            None
+        };
+        let name = match &area {
+            Some(area) => format!("{area} Group"),
+            None => format!("Group {group_id}"),
+        };
+
+        let unique_id = format!("{serial}-group-{group_id}");
+        let config = CoverConfig {
+            base: EntityConfig {
+                unique_id: unique_id.clone(),
+                name: None,
+                availability_topic: format!("{MODEL}/group/{serial}/{group_id}/availability"),
+                device_class: Some("shade".to_string()),
+                origin: Origin::default(),
+                device: Device {
+                    suggested_area: area,
+                    identifiers: vec![unique_id.clone()],
+                    via_device: Some(format!("{MODEL}-{serial}")),
+                    name,
+                    manufacturer: HUNTER_DOUGLAS.to_string(),
+                    model: MODEL.to_string(),
+                    connections: vec![],
+                    sw_version: None,
+                },
+                entity_category: None,
+                icon: None,
+            },
+            command_topic: format!("{MODEL}/group/{serial}/{group_id}/command"),
+            position_topic: format!("{MODEL}/group/{serial}/{group_id}/position"),
+            set_position_topic: format!("{MODEL}/group/{serial}/{group_id}/set_position"),
+            state_topic: format!("{MODEL}/group/{serial}/{group_id}/state"),
+        };
+
+        reg.config(
+            format!("{}/cover/{unique_id}/config", state.discovery_prefix),
+            serde_json::to_string(&config)?,
+        );
+
+        reg.update(config.base.availability_topic, "online");
+
+        // Report the average position of the shades in the group
+        let positions: Vec<u32> = members
+            .iter()
+            .filter_map(|shade| shade.pos1_percent())
+            .map(u32::from)
+            .collect();
+        if !positions.is_empty() {
+            let pos = positions.iter().sum::<u32>() / positions.len() as u32;
+            reg.update(config.position_topic, format!("{pos}"));
+            reg.update(
+                config.state_topic,
+                if pos == 0 { "closed" } else { "open" },
+            );
+        }
+    }
+
     Ok(())
 }
 
@@ -1031,6 +1108,18 @@ impl ServeMqttCommand {
                 .route(
                     format!("{MODEL}/shade/:serial/:shade_id/command"),
                     mqtt_shade_command,
+                )
+                .await?;
+            router
+                .route(
+                    format!("{MODEL}/group/:serial/:group_id/set_position"),
+                    mqtt_group_set_position,
+                )
+                .await?;
+            router
+                .route(
+                    format!("{MODEL}/group/:serial/:group_id/command"),
+                    mqtt_group_command,
                 )
                 .await?;
 
@@ -1554,6 +1643,117 @@ async fn mqtt_shade_command(
         }
         _ => {
             log::warn!("Command {command} has no handler");
+        }
+    }
+
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct SerialAndGroup {
+    serial: String,
+    #[serde(deserialize_with = "parse_deser")]
+    group_id: i32,
+}
+
+async fn advise_hass_of_group_position(
+    state: &Arc<Pv2MqttState>,
+    group_id: i32,
+    position: u8,
+) -> anyhow::Result<()> {
+    let serial = &state.serial;
+    state
+        .client
+        .publish(
+            format!("{MODEL}/group/{serial}/{group_id}/position"),
+            format!("{position}"),
+            QoS::AtMostOnce,
+            false,
+        )
+        .await?;
+    state
+        .client
+        .publish(
+            format!("{MODEL}/group/{serial}/{group_id}/state"),
+            if position == 0 { "closed" } else { "open" },
+            QoS::AtMostOnce,
+            false,
+        )
+        .await?;
+    Ok(())
+}
+
+async fn mqtt_group_set_position(
+    Params(SerialAndGroup { serial, group_id }): Params<SerialAndGroup>,
+    Topic(topic): Topic,
+    State(state): State<Arc<Pv2MqttState>>,
+    Payload(position): Payload<u8>,
+) -> anyhow::Result<()> {
+    if serial != state.serial {
+        log::warn!(
+            "ignoring {topic} which is intended for \
+                    serial={serial}, while we are serial {actual_serial}",
+            actual_serial = state.serial
+        );
+        return Ok(());
+    }
+
+    let shade_pos = ShadePosition {
+        pos_kind_1: PositionKind::PrimaryRail,
+        pos_kind_2: None,
+        position_1: ShadePosition::percent_to_pos(position),
+        position_2: None,
+    };
+
+    log::info!("Set group {group_id} position to {position} ({shade_pos:?})");
+    state
+        .hub
+        .load()
+        .hub
+        .change_group_position(group_id, shade_pos)
+        .await?;
+
+    // The shades report their own positions as they move; the group
+    // shows its target right away and is corrected by the next update.
+    advise_hass_of_group_position(&state, group_id, position).await
+}
+
+async fn mqtt_group_command(
+    Params(SerialAndGroup { serial, group_id }): Params<SerialAndGroup>,
+    Topic(topic): Topic,
+    State(state): State<Arc<Pv2MqttState>>,
+    Payload(command): Payload<String>,
+) -> anyhow::Result<()> {
+    if serial != state.serial {
+        log::warn!(
+            "ignoring {topic} which is intended for \
+                    serial={serial}, while we are serial {actual_serial}",
+            actual_serial = state.serial
+        );
+        return Ok(());
+    }
+
+    let hub = state.hub.load();
+
+    log::info!("{command} group {group_id}");
+    match command.as_ref() {
+        "OPEN" => {
+            hub.hub.move_group(group_id, ShadeUpdateMotion::Up).await?;
+            advise_hass_of_group_position(&state, group_id, 100).await?;
+        }
+        "CLOSE" => {
+            hub.hub
+                .move_group(group_id, ShadeUpdateMotion::Down)
+                .await?;
+            advise_hass_of_group_position(&state, group_id, 0).await?;
+        }
+        "STOP" => {
+            hub.hub
+                .move_group(group_id, ShadeUpdateMotion::Stop)
+                .await?;
+        }
+        _ => {
+            log::warn!("Command {command} has no handler for a group");
         }
     }
 

@@ -175,6 +175,48 @@ impl Hub {
         Ok(response.shade)
     }
 
+    /// Sets the position of every shade in a group with a single request
+    pub async fn change_group_position(
+        &self,
+        group_id: i32,
+        position: ShadePosition,
+    ) -> anyhow::Result<()> {
+        let url = self.url(&format!("api/shades?groupId={group_id}"));
+
+        let _res: serde_json::Value = request_with_json_response(
+            Method::PUT,
+            url,
+            &json!({
+                "shade": {
+                    "positions": position
+                }
+            }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Performs a motion on every shade in a group with a single request
+    pub async fn move_group(
+        &self,
+        group_id: i32,
+        motion: ShadeUpdateMotion,
+    ) -> anyhow::Result<()> {
+        let url = self.url(&format!("api/shades?groupId={group_id}"));
+
+        let _res: serde_json::Value = request_with_json_response(
+            Method::PUT,
+            url,
+            &json!({
+                "shade": {
+                    "motion": motion
+                }
+            }),
+        )
+        .await?;
+        Ok(())
+    }
+
     /// Returns the list of affected shades
     pub async fn activate_scene(&self, scene_id: i32) -> anyhow::Result<Vec<i32>> {
         let url = self.url(&format!("api/scenes?sceneId={scene_id}"));
