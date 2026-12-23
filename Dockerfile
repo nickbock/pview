@@ -27,7 +27,7 @@ RUN --mount=type=ssh \
     --mount=type=cache,target=/root/.cargo/registry \
     --mount=type=cache,target=/root/.cargo/git \
     --mount=type=cache,target=/work/target \
-    cargo install --bin pview --path .
+    cargo install --locked --bin pview --path .
 
 ####################################################################################################
 ## Final image
