@@ -1057,24 +1057,38 @@ impl ServeMqttCommand {
         if !args.hub_ip_was_specified_by_user() {
             let tx = tx.clone();
             let serial = args.hub_serial()?;
-            let mut disco = crate::discovery::resolve_hubs(None).await?;
             tokio::spawn(async move {
-                while let Some(resolved_hub) = disco.recv().await {
-                    log::trace!("disco resolved: {resolved_hub:?}");
-                    if let Some(user_data) = &resolved_hub.user_data {
-                        if let Some(serial) = &serial {
-                            if *serial != user_data.serial_number {
-                                continue;
-                            }
-                        }
+                // The underlying mdns query loop terminates on any socket
+                // error. Keep discovery alive by starting it again, as
+                // it is how we learn about a changed hub address.
+                loop {
+                    match crate::discovery::resolve_hubs(None).await {
+                        Ok(mut disco) => {
+                            while let Some(resolved_hub) = disco.recv().await {
+                                log::trace!("disco resolved: {resolved_hub:?}");
+                                if let Some(user_data) = &resolved_hub.user_data {
+                                    if let Some(serial) = &serial {
+                                        if *serial != user_data.serial_number {
+                                            continue;
+                                        }
+                                    }
 
-                        if let Err(err) = tx.send(ServerEvent::HubDiscovered(resolved_hub)).await {
-                            log::error!("discovery: send to main thread: {err:#}");
-                            break;
+                                    if let Err(err) =
+                                        tx.send(ServerEvent::HubDiscovered(resolved_hub)).await
+                                    {
+                                        log::error!("discovery: send to main thread: {err:#}");
+                                        return;
+                                    }
+                                }
+                            }
+                            log::warn!("fell out of disco loop; restarting discovery in 60s");
+                        }
+                        Err(err) => {
+                            log::error!("starting discovery: {err:#}; retrying in 60s");
                         }
                     }
+                    tokio::time::sleep(Duration::from_secs(60)).await;
                 }
-                log::warn!("fell out of disco loop");
             });
         }
 
@@ -1193,6 +1207,30 @@ impl ServeMqttCommand {
         Ok(())
     }
 
+    /// Called when the hub answered a periodic update while it was
+    /// marked as unresponsive. Discovery is not required to notice
+    /// that the hub is back.
+    async fn handle_recovery(&self, state: &Arc<Pv2MqttState>) -> anyhow::Result<()> {
+        log::info!("Hub is responding again");
+
+        let hub = state.hub.load_full();
+        let user_data = hub.hub.get_user_data().await.context("get_user_data")?;
+
+        state.responding.store(true, Ordering::SeqCst);
+        state.hub.store(Arc::new(FullyResolvedHub {
+            hub: hub.hub.clone(),
+            user_data,
+        }));
+        // The hub may have restarted and forgotten about our hook
+        self.update_homeautomation_hook(state)
+            .await
+            .context("update_homeautomation_hook")?;
+        register_with_hass(state)
+            .await
+            .context("register_with_hass")?;
+        Ok(())
+    }
+
     async fn handle_discovery(
         &self,
         state: &Arc<Pv2MqttState>,
@@ -1215,8 +1253,10 @@ impl ServeMqttCommand {
                 log::info!("Hub ip, name or connectivity status changed");
 
                 state.responding.store(true, Ordering::SeqCst);
+                // Use the hub that was just discovered, rather than the
+                // one we already had, so that a changed address is adopted
                 state.hub.store(Arc::new(FullyResolvedHub {
-                    hub: hub.hub.clone(),
+                    hub: new_hub.hub.clone(),
                     user_data,
                 }));
                 self.update_homeautomation_hook(state)
@@ -1277,8 +1317,15 @@ impl ServeMqttCommand {
                     }
                 }
 
-                ServerEvent::PeriodicStateUpdate => {
-                    if let Err(err) = register_with_hass(&state).await {
+                ServerEvent::PeriodicStateUpdate => match register_with_hass(&state).await {
+                    Ok(()) => {
+                        if !state.responding.load(Ordering::SeqCst) {
+                            if let Err(err) = self.handle_recovery(&state).await {
+                                log::error!("During handle_recovery: {err:#?}");
+                            }
+                        }
+                    }
+                    Err(err) => {
                         log::error!("During register_with_hass: {err:#?}");
 
                         let mut unresponsive = false;
@@ -1287,7 +1334,7 @@ impl ServeMqttCommand {
                         // the penultimate cause, so we have to walk the chain to find it.
                         for cause in err.chain() {
                             if let Some(http_err) = cause.downcast_ref::<reqwest::Error>() {
-                                if http_err.is_connect() {
+                                if http_err.is_connect() || http_err.is_timeout() {
                                     unresponsive = true;
                                     break;
                                 }
@@ -1304,7 +1351,7 @@ impl ServeMqttCommand {
                             }
                         }
                     }
-                }
+                },
             }
         }
     }
