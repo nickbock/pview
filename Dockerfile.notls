@@ -14,7 +14,7 @@ RUN case "$TARGETPLATFORM" in \
       *) echo "Do $TARGETPLATFORM"; exit 1 ;; \
     esac ; \
     echo "Building for $TARGETPLATFORM via $(cat /rust_target.txt)"
-RUN apk --no-cache add clang git curl rustup musl lld
+RUN apk --no-cache add clang gcc musl-dev git curl rustup musl lld
 RUN rustup-init -y
 ENV PATH=/root/.cargo/bin:$PATH
 RUN rustup target add $(cat /rust_target.txt)
