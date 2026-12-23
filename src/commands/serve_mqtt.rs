@@ -734,10 +734,7 @@ async fn register_shades(
         if !positions.is_empty() {
             let pos = positions.iter().sum::<u32>() / positions.len() as u32;
             reg.update(config.position_topic, format!("{pos}"));
-            reg.update(
-                config.state_topic,
-                if pos == 0 { "closed" } else { "open" },
-            );
+            reg.update(config.state_topic, if pos == 0 { "closed" } else { "open" });
         }
     }
 

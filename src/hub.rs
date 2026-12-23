@@ -197,11 +197,7 @@ impl Hub {
     }
 
     /// Performs a motion on every shade in a group with a single request
-    pub async fn move_group(
-        &self,
-        group_id: i32,
-        motion: ShadeUpdateMotion,
-    ) -> anyhow::Result<()> {
+    pub async fn move_group(&self, group_id: i32, motion: ShadeUpdateMotion) -> anyhow::Result<()> {
         let url = self.url(&format!("api/shades?groupId={group_id}"));
 
         let _res: serde_json::Value = request_with_json_response(
