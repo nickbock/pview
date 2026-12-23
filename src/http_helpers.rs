@@ -2,6 +2,11 @@ use anyhow::Context;
 use std::time::Duration;
 use thiserror::Error;
 
+/// The hub answers within a second or so when it is healthy.
+/// Requests are processed one at a time, so a long timeout here
+/// stalls everything else while the hub is not answering.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+
 #[derive(Error, Debug)]
 #[error("Hub is Locked for maintenance. Response: {body}")]
 pub struct LockedError {
@@ -24,7 +29,7 @@ pub async fn get_request_with_json_response<T: reqwest::IntoUrl, R: serde::de::D
     url: T,
 ) -> anyhow::Result<R> {
     let response = reqwest::Client::builder()
-        .timeout(Duration::from_secs(60))
+        .timeout(REQUEST_TIMEOUT)
         .build()?
         .request(reqwest::Method::GET, url)
         .send()
@@ -72,7 +77,7 @@ pub async fn request_with_json_response<
     body: &B,
 ) -> anyhow::Result<R> {
     let response = reqwest::Client::builder()
-        .timeout(Duration::from_secs(60))
+        .timeout(REQUEST_TIMEOUT)
         .build()?
         .request(method, url)
         .json(body)
