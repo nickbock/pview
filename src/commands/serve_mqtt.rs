@@ -1653,12 +1653,17 @@ struct SerialAndGroup {
     group_id: i32,
 }
 
+/// Tells hass the position that a group, and each of the shades in it,
+/// has been sent to. The shades report their real positions as they
+/// move; this shows the target right away instead of at the next update.
 async fn advise_hass_of_group_position(
     state: &Arc<Pv2MqttState>,
     group_id: i32,
     position: u8,
 ) -> anyhow::Result<()> {
     let serial = &state.serial;
+    let label = if position == 0 { "closed" } else { "open" };
+
     state
         .client
         .publish(
@@ -1672,11 +1677,18 @@ async fn advise_hass_of_group_position(
         .client
         .publish(
             format!("{MODEL}/group/{serial}/{group_id}/state"),
-            if position == 0 { "closed" } else { "open" },
+            label,
             QoS::AtMostOnce,
             false,
         )
         .await?;
+
+    let hub = state.hub.load();
+    for shade in hub.hub.list_shades(Some(group_id), None).await? {
+        let shade_id = shade.id.to_string();
+        advise_hass_of_position(state, &shade_id, position).await?;
+        advise_hass_of_state_label(state, &shade_id, label).await?;
+    }
     Ok(())
 }
 
@@ -1710,8 +1722,6 @@ async fn mqtt_group_set_position(
         .change_group_position(group_id, shade_pos)
         .await?;
 
-    // The shades report their own positions as they move; the group
-    // shows its target right away and is corrected by the next update.
     advise_hass_of_group_position(&state, group_id, position).await
 }
 
