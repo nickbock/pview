@@ -17,8 +17,8 @@ on:
       - ".dockerignore"
 
 env:
-  IMAGE_WITH_TLS: ghcr.io/wez/pview
-  IMAGE_NO_TLS: ghcr.io/wez/pview-no-tls
+  IMAGE_WITH_TLS: ghcr.io/${{ github.repository_owner }}/pview
+  IMAGE_NO_TLS: ghcr.io/${{ github.repository_owner }}/pview-no-tls
 
 jobs:
   build-tls:
